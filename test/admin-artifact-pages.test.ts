@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Readable } from "node:stream";
 import type { AddressInfo } from "node:net";
 import { createInsecureTestServer } from "../src/api/server.ts";
 import { buildApp } from "../src/wiring.ts";
@@ -17,6 +18,7 @@ function start() {
     auditLog: built.auditLog,
     sessions: built.sessions,
     errors: built.errors,
+    files: built.files,
   });
   server.listen(0);
   const base = `http://localhost:${(server.address() as AddressInfo).port}`;
@@ -25,6 +27,41 @@ function start() {
 
 const ALICE_ADMIN = { "x-admin-actor": "admin-alice@default-org" };
 const json = async (r: Response): Promise<any> => r.json();
+
+test("admin All scopes includes uploads from people without sessions", async () => {
+  const s = start();
+  try {
+    const file = await s.built.app.uploadFileForViewer("upload-only", {
+      name: "notes.txt",
+      mimetype: "text/plain",
+      data: Readable.from(Buffer.from("no conversation")),
+    });
+    assert.ok(file);
+    assert.deepEqual(await s.built.sessions.listByParticipant("upload-only"), []);
+    assert.equal(
+      (await s.built.admin.listGrants()).some((g) => g.principalId === "upload-only"),
+      false,
+    );
+    const list = (status: string, headers = ALICE_ADMIN) =>
+      fetch(`${s.base}/v1/admin/files?scope=org:default-org&status=${status}`, { headers });
+    assert.equal((await list("active", { "x-admin-actor": "upload-only@default-org" })).status, 403);
+    assert.deepEqual(
+      (await json(await list("active"))).files.map((f: any) => f.id),
+      [file.id],
+    );
+    await s.built.app.setFileEnabledForViewer(file.id, "upload-only", false);
+    assert.deepEqual((await json(await list("active"))).files, []);
+    assert.equal((await list("trash", { "x-admin-actor": "upload-only@default-org" })).status, 403);
+    const trash = await json(await list("trash"));
+    assert.deepEqual(
+      trash.files.map((f: any) => f.id),
+      [file.id],
+    );
+    assert.equal(trash.files[0].openable, false);
+  } finally {
+    await s.close();
+  }
+});
 
 test("per-kind artifact reads are scope-filtered, authz-gated, and audited", async () => {
   const s = start();
@@ -336,6 +373,60 @@ test("the skills list + detail link an imported skill to its pack; built-in/pers
       detail.pack,
       { id: pack.id, url: "https://github.com/acme/skills-pack.git" },
       "the drill-in detail carries the same pack provenance",
+    );
+  } finally {
+    await s.close();
+  }
+});
+
+test("admin file lifecycle uses stored ownership, filters trash, and retains its existing response fields", async () => {
+  const s = start();
+  try {
+    await s.built.files.put({
+      id: "file",
+      ownerScopeId: "personal:U1",
+      createdBy: "U1",
+      name: "notes.txt",
+      path: "notes.txt",
+      mimetype: "text/plain",
+      data: Buffer.from("notes"),
+      direction: "in",
+    });
+    const mutate = (method: string, path: string, headers = ALICE_ADMIN) =>
+      fetch(`${s.base}${path}`, { method, headers });
+    assert.equal(
+      (await mutate("DELETE", "/v1/admin/files/file", { "x-admin-actor": "nobody@default-org" })).status,
+      403,
+    );
+    assert.equal(
+      (await mutate("POST", "/v1/admin/files/file/restore", { "x-admin-actor": "nobody@default-org" })).status,
+      403,
+    );
+    assert.equal((await mutate("DELETE", "/v1/admin/files/missing")).status, 404);
+    assert.equal((await mutate("DELETE", "/v1/admin/files/file?scope=personal:OTHER")).status, 200);
+    assert.equal((await mutate("DELETE", "/v1/admin/files/file")).status, 200);
+    assert.equal((await mutate("GET", "/v1/admin/files/read?id=file")).status, 404);
+    assert.equal((await mutate("GET", "/v1/admin/files/download?id=file")).status, 404);
+    const active = await json(await mutate("GET", "/v1/admin/files?scope=personal:U1"));
+    assert.deepEqual(active.files, []);
+    assert.equal((await mutate("GET", "/v1/admin/files?scope=personal:U1&status=wrong")).status, 400);
+    const trash = await json(await mutate("GET", "/v1/admin/files?scope=personal:U1&status=trash"));
+    assert.equal(trash.files[0].id, "file");
+    assert.equal(trash.files[0].scopeId, "personal:U1");
+    assert.equal(trash.files[0].openable, false);
+    assert.equal(trash.files[0].size, 5);
+    assert.deepEqual((await json(await mutate("GET", "/v1/admin/files?scope=personal:OTHER&status=trash"))).files, []);
+    assert.equal((await mutate("POST", "/v1/admin/files/file/restore?scope=personal:OTHER")).status, 200);
+    assert.equal((await mutate("POST", "/v1/admin/files/file/restore")).status, 200);
+    assert.equal((await json(await mutate("GET", "/v1/admin/files/read?id=file"))).content, "notes");
+    assert.deepEqual(
+      (await s.built.auditLog.events())
+        .filter((event) => ["file.trash", "file.restore"].includes(event.action))
+        .map((event) => [event.action, event.scopeLabel]),
+      [
+        ["file.trash", "personal:U1"],
+        ["file.restore", "personal:U1"],
+      ],
     );
   } finally {
     await s.close();

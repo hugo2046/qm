@@ -4980,6 +4980,9 @@
       document.getElementById("brand-product").textContent = brandSelfLabel();
       document.title = `${brandSelfLabel()} Admin`;
       let page = 1;
+      let fileStatus = "active";
+      let fileMutation = null;
+      let fileMutationError = null;
 
       const FOCUS_STALE_MS = 60000;
       const viewLoadedAt = {};
@@ -5585,6 +5588,7 @@
       }
       function stateToUrl(st) {
         const p = new URLSearchParams();
+        if (st.view === "files") p.set("status", st.status || fileStatus);
         if (st.scope && SCOPED.has(st.view)) p.set("scope", st.scope);
         if (st.session) p.set("session", st.session);
         if (st.principal) p.set("principal", st.principal);
@@ -5640,6 +5644,7 @@
         else if (session) resolvedView = "history";
         return {
           view: resolvedView,
+          status: p.get("status") === "trash" ? "trash" : "active",
           scope: p.get("scope") || scope,
           session,
           turn: turnRaw == null || turnRaw === "" ? null : turnRaw,
@@ -5659,6 +5664,7 @@
 
       let transcriptObserver = null;
       function render(st) {
+        dataReq++;
         if (transcriptObserver) {
           transcriptObserver.disconnect();
           transcriptObserver = null;
@@ -5667,6 +5673,7 @@
         view = st.view;
         scope = st.scope;
         page = st.page || 1;
+        fileStatus = st.status || "active";
         historyKind = st.historyKind || "conversation";
         $("app-view").classList.toggle("history-view", view === "history");
         $("app-view").classList.toggle("governance-view", view === "governance");
@@ -5715,6 +5722,7 @@
         render(st);
       }
       function go(st) {
+        if (st.view === "files" && !st.status) st = { ...st, status: fileStatus };
         const leavingDraft = hasGovernanceDraft() && (st.view !== view || st.scope !== scope);
         if (!leavingDraft) return commitGo(st);
         if (governanceSaveInFlight()) {
@@ -5911,6 +5919,7 @@
             const b = document.createElement("button");
             b.type = "button";
             b.className = "shell-tab" + (tab.active ? " active" : "");
+            if (view === "files") b.setAttribute("aria-pressed", String(Boolean(tab.active)));
             b.textContent = tab.count != null ? tab.label + " " + Number(tab.count).toLocaleString() : tab.label;
             b.onclick = tab.onClick;
             wrap.appendChild(b);
@@ -5986,6 +5995,7 @@
 
       function defaultShell(extras = {}) {
         const title = VIEW_TITLE[view] || titleCase(view);
+        if (view === "files") extras = { tabs: fileStatusTabs(), ...extras };
         if (SCOPED.has(view) && !orgWideView()) {
           pageShell({
             back: {
@@ -8390,6 +8400,7 @@
         const q = "scope=" + encodeURIComponent(scope);
         const ep = ENDPOINT[view] || view;
         let path = ORG_WIDE.has(view) ? `/api/${ep}` : `/api/${ep}?${q}`;
+        if (view === "files") path += "&status=" + fileStatus;
 
         if (view === "memory" && orgWideView() && urlToState().mem !== "edit") path = "/api/memory/scopes";
         if (view === "history") {
@@ -14432,6 +14443,93 @@
         return block;
       }
 
+      function fileStatusTabs() {
+        return ["active", "trash"].map((status) => ({
+          label: status === "trash" ? "Trash" : "Files",
+          active: fileStatus === status,
+          onClick: () => go({ ...urlToState(), status }),
+        }));
+      }
+
+      async function mutateFile(file, button, notice) {
+        if (fileMutation) return;
+        const status = fileStatus;
+        const request = dataReq;
+        let failureScope = scope;
+        let failureStatus = status;
+        let refreshRequest = null;
+        if (status === "active") {
+          const confirmed = await reviewGovernanceChange({
+            title: "Move file to Trash?",
+            subtitle: "This file will no longer be available to its owner or people it was shared with.",
+            facts: [
+              ["File", file.name || fileName(file.path)],
+              ["Scope", shortName(file.scopeId)],
+            ],
+            warning:
+              "You can restore this file from Trash. Downloaded copies and existing workspace copies are not removed.",
+            confirmLabel: "Move to Trash",
+            danger: true,
+          });
+          if (!confirmed || request !== dataReq || view !== "files" || fileMutation) return;
+        }
+        fileMutation = file.id;
+        fileMutationError = null;
+        document.querySelectorAll(".file-action").forEach((action) => {
+          action.disabled = true;
+        });
+        button.textContent = status === "trash" ? "Restoring…" : "Moving…";
+        notice.textContent = "";
+        try {
+          const result = await api(
+            status === "trash" ? "POST" : "DELETE",
+            "/api/files/" + encodeURIComponent(file.id) + (status === "trash" ? "/restore" : ""),
+          );
+          if (!result.ok) throw new Error(result.data?.message || `File update failed (${result.status}).`);
+          for (const key of dataCache.keys()) if (key.startsWith("/api/files?")) dataCache.delete(key);
+          if (view === "files") {
+            failureScope = scope;
+            failureStatus = fileStatus;
+            refreshRequest = dataReq + 1;
+            await renderData();
+          }
+        } catch (error) {
+          if (
+            view === "files" &&
+            scope === failureScope &&
+            fileStatus === failureStatus &&
+            (refreshRequest === null || refreshRequest === dataReq)
+          ) {
+            const root = $("view-data");
+            let currentNotice = root.querySelector('[role="status"]');
+            if (!currentNotice) {
+              currentNotice = document.createElement("div");
+              currentNotice.setAttribute("role", "status");
+              root.replaceChildren(currentNotice);
+            }
+            currentNotice.textContent = error instanceof Error ? error.message : "The service could not be reached.";
+            if (refreshRequest === null) {
+              fileMutationError = { scope: failureScope, status: failureStatus, message: currentNotice.textContent };
+            }
+            if (refreshRequest !== null) {
+              const applied = status === "trash" ? "File restored" : "File moved to Trash";
+              currentNotice.textContent = `${applied}, but the list could not be refreshed. Select Files or Trash to retry. ${currentNotice.textContent}`;
+            }
+            currentNotice.className = "status err";
+          }
+        } finally {
+          fileMutation = null;
+          if (view === "files") {
+            document.querySelectorAll(".file-action").forEach((action) => {
+              action.disabled = false;
+              action.textContent = fileStatus === "trash" ? "Restore" : "Move to Trash";
+            });
+            if (button.isConnected) button.focus();
+            else $("shellbar").querySelector(".shell-search input")?.focus();
+          }
+        }
+      }
+
       function renderFiles(root, d) {
         const all = (d.files || []).slice().sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
         const capped = all.length >= 2000;
@@ -14439,17 +14537,53 @@
 
         const files = orgOwnView() ? all.filter((f) => scopeKind(f.scopeId) === "org") : all;
         const names = files.map((f) => (f.name || fileName(f.path)).toLowerCase());
-        const list = denseList(
-          files,
-          (f) => ({
-            icon: fileThumb(f),
-            name: f.name || fileName(f.path),
-            preview: index ? shortName(f.scopeId) : "",
-            time: fmtBytes(f.size || 0) + " · " + relTime(f.createdAt),
-          }),
-          downloadFile,
-          "No documents saved yet.",
-        );
+        const list = document.createElement("div");
+        list.className = "dense-list";
+        const notice = document.createElement("div");
+        notice.className = "status";
+        notice.setAttribute("role", "status");
+        if (fileMutationError?.scope === scope && fileMutationError.status === fileStatus) {
+          notice.textContent = fileMutationError.message;
+          notice.className = "status err";
+        }
+        for (const file of files) {
+          const row = document.createElement("article");
+          row.className = "dense-row";
+          const name = document.createElement(fileStatus === "active" && file.openable ? "button" : "span");
+          name.className = "dense-name";
+          name.textContent = file.name || fileName(file.path);
+          if (name.tagName === "BUTTON") {
+            name.type = "button";
+            name.classList.add("link", "file-open");
+            name.onclick = () => downloadFile(file);
+          }
+          const preview = document.createElement("span");
+          preview.className = "dense-preview";
+          preview.textContent = index ? shortName(file.scopeId) : "";
+          const time = document.createElement("span");
+          time.className = "dense-time";
+          time.textContent = fmtBytes(file.size || 0) + " · " + relTime(file.createdAt);
+          const action = document.createElement("button");
+          action.className = "file-action";
+          action.type = "button";
+          action.textContent = fileStatus === "trash" ? "Restore" : "Move to Trash";
+          action.disabled = Boolean(fileMutation);
+          action.onclick = () => void mutateFile(file, action, notice);
+          row.append(
+            fileThumb(fileStatus === "trash" ? { ...file, openable: false } : file),
+            name,
+            preview,
+            time,
+            action,
+          );
+          list.appendChild(row);
+        }
+        if (!files.length) {
+          const empty = document.createElement("p");
+          empty.className = "empty";
+          empty.textContent = fileStatus === "trash" ? "Trash is empty." : "No documents saved yet.";
+          list.appendChild(empty);
+        }
         const noMatch = document.createElement("p");
         noMatch.className = "empty hidden";
         noMatch.textContent = capped ? "No files match — only the newest 2,000 are searched." : "No files match.";
@@ -14461,7 +14595,7 @@
             scopeIndexList(all, {
               latestOf: (f) => f.createdAt || 0,
               noun: "file",
-              empty: "No documents saved yet.",
+              empty: fileStatus === "trash" ? "Trash is empty." : "No documents saved yet.",
             }),
           );
           if (capped) {
@@ -14477,11 +14611,12 @@
           key: "files",
           indexWrap: scopeWrap,
           listWrap: fileWrap,
-          rows: [...list.children],
+          rows: [...list.querySelectorAll(".dense-row")],
           names,
           noMatch,
           total: files.length,
           shell: {
+            tabs: fileStatusTabs(),
             ...(index
               ? {}
               : {
@@ -14495,7 +14630,8 @@
           },
           placeholder: index ? "Search all files…" : "Search files…",
         });
-        root.appendChild(fileUploadBox());
+        if (fileStatus === "active") root.appendChild(fileUploadBox());
+        root.appendChild(notice);
         const card = bareDataCard(fileWrap);
         if (scopeWrap) card.querySelector(".body").prepend(scopeWrap);
         root.appendChild(card);

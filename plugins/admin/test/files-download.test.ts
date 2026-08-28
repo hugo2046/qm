@@ -36,6 +36,10 @@ const core = createServer((req: IncomingMessage, res) => {
     res.writeHead(200, { "content-type": "application/json" });
     return void res.end(JSON.stringify({ file: { id: "file-1", name: "note.txt" } }));
   }
+  if ((req.url ?? "").startsWith("/v1/admin/files")) {
+    res.writeHead(200, { "content-type": "application/json" });
+    return void res.end(JSON.stringify(req.method === "GET" ? { files: [] } : { ok: true }));
+  }
   res.writeHead(404, { "content-type": "application/json" });
   res.end(JSON.stringify({ error: "not_found" }));
 });
@@ -116,3 +120,35 @@ test("a core reset mid-download does not crash the plugin", async () => {
   const alive = await fetch(`${base}/healthz`);
   assert.equal(alive.status, 200);
 });
+
+test("file listing forwards status and scope", async () => {
+  const r = await fetch(`${base}/api/files?status=trash&scope=personal%3AU1`, { headers: { cookie: ADMIN } });
+  assert.equal(r.status, 200);
+  assert.equal(calls.at(-1)!.url, "/v1/admin/files?status=trash&scope=personal%3AU1");
+});
+
+for (const [method, suffix] of [
+  ["DELETE", ""],
+  ["POST", "/restore"],
+]) {
+  test(`${method} file mutation uses the authenticated admin actor and signed core route`, async () => {
+    const r = await fetch(`${base}/api/files/file-1${suffix}`, {
+      method,
+      headers: { cookie: ADMIN, "x-admin-actor": "forged@acme" },
+    });
+    assert.equal(r.status, 200);
+    assert.deepEqual(await r.json(), { ok: true });
+    assert.deepEqual(calls.at(-1), {
+      method,
+      url: `/v1/admin/files/file-1${suffix}`,
+      actor: "U-admin@acme",
+      signed: true,
+    });
+  });
+  test(`${method} file mutation requires identity before forwarding`, async () => {
+    const before = calls.length;
+    const r = await fetch(`${base}/api/files/file-1${suffix}`, { method });
+    assert.equal(r.status, 401);
+    assert.equal(calls.length, before);
+  });
+}

@@ -318,19 +318,24 @@ export function createAppHelpers(deps: AppDeps, app: App) {
     inScope?: ScopeId,
   ): Promise<FileListPage> {
     const myScopes = await currentResourceScopesForViewer(principalId);
-    const owned = await deps.files.listOwnedByScopes(myScopes, {
-      ...opts,
-      ...(inScope ? { createdInScope: inScope } : {}),
-    });
-    const handles = await deps.acl.handlesFor(myScopes);
+    const personal = scopeId("personal", principalId);
+    const trash = opts?.enabled === false;
+    const owned = await deps.files.listOwnedByScopes(
+      trash ? myScopes.filter((scope) => scope === personal) : myScopes,
+      {
+        ...opts,
+        ...(inScope ? { createdInScope: inScope } : {}),
+      },
+    );
+    const handles = trash ? [] : await deps.acl.handlesFor(myScopes);
     const refs = handles.map((h) => ({ ownerScopeId: h.ownerScopeId, path: h.ownerPath }));
     const sharedRows = await deps.files.resolveByOwnerPaths(refs);
     const shared = sharedRows
       .filter((f) => !myScopes.includes(f.ownerScopeId) && (!inScope || f.createdInScope === inScope))
       .sort((a, b) => b.updatedAt - a.updatedAt);
     return {
-      owned: owned.files.map(toFileItem),
-      shared: shared.map(toFileItem),
+      owned: owned.files.map((file) => ({ ...toFileItem(file), canManage: file.ownerScopeId === personal })),
+      shared: shared.map((file) => ({ ...toFileItem(file), canManage: false })),
       ...(owned.nextCursor ? { nextCursor: owned.nextCursor } : {}),
     };
   }

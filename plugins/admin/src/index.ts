@@ -281,6 +281,7 @@ async function coreWhoami(principal: string): Promise<{ isAdmin: boolean; role?:
 }
 
 const WRITES = new Map<string, string[]>([
+  ["files", ["POST", "DELETE"]],
   ["grants", ["POST", "DELETE"]],
   ["memory", ["PUT"]],
   ["crons", ["PUT"]],

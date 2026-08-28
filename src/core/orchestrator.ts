@@ -10,7 +10,7 @@ import type {
   PendingApproval,
   PendingApprovalRecord,
 } from "../types.ts";
-import { scopeId as toScopeId, personalScope } from "../types.ts";
+import { scopeId as toScopeId, personalScope, parseScopeId } from "../types.ts";
 import { turnOriginRequestFields } from "./turn-origin.ts";
 import { resolveTurnFastMode } from "./turn-options.ts";
 import { orgId } from "../config.ts";
@@ -1822,6 +1822,47 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
             `[orchestrator] trigger delivery has no surface tools (missing deliveries store?) — reply would be lost session=${session.id}`,
           );
 
+        const mayReadArtifact = async (artifact: FileArtifact): Promise<boolean> => {
+          await deps.identity.refresh();
+          if (!(await managedRosterIsCurrent())) return false;
+          const currentPrincipals = conversation.audience.map((principal) => deps.identity.classify(principal.id));
+          if (!deps.identity.audienceIsAllInternal(currentPrincipals)) return false;
+          const audience = conversation.audience.map((principal, index) => ({
+            ...principal,
+            teamIds: currentPrincipals[index]!.teamIds ?? principal.teamIds,
+          }));
+          const currentScope = parseScopeId(scopeId);
+          if (
+            !managedGroupRef &&
+            deps.directory &&
+            (currentScope.kind === "channel" || currentScope.kind === "group")
+          ) {
+            const membership =
+              currentScope.kind === "channel" ? deps.directory.channelMembership : deps.directory.groupMembership;
+            const memberships = await Promise.all(
+              audience
+                .filter((principal) => principal.type === "internal")
+                .map((principal) => membership.call(deps.directory, currentScope.ref, principal.id)),
+            );
+            if (memberships.includes(false)) return false;
+          }
+          if (
+            audience.every((principal) =>
+              principalEntitledToScope(principal, artifact.ownerScopeId, scopeId, resolution.orgScopeId),
+            )
+          )
+            return true;
+          const handles = await deps.acl.handlesForAudience(
+            audience,
+            scopeId,
+            resolution.orgScopeId,
+            principalEntitledToScope,
+          );
+          return handles.some(
+            (handle) => handle.ownerScopeId === artifact.ownerScopeId && handle.ownerPath === artifact.path,
+          );
+        };
+
         const tools = createToolContext({
           sandbox: deps.sandbox,
           provision,
@@ -1850,6 +1891,7 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
           acl: deps.acl,
           files: deps.files,
           miniapps: deps.miniapps,
+          mayReadArtifact,
           auditLog: deps.auditLog,
           createdBy: actor.id,
           ...(() => {
@@ -2139,24 +2181,6 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
         const visibleHistory = filterHistory(forModelContext(rawEntries, { includeSecurityTainted: false }));
         const maxEntrySeq = rawEntries.length ? rawEntries[rawEntries.length - 1]!.seq : -1;
         const rehydrateTape = (messages: readonly unknown[]) => {
-          let readableHandles: Awaited<ReturnType<typeof deps.acl.handlesForAudience>> | undefined;
-          const mayReadArtifact = async (artifact: FileArtifact): Promise<boolean> => {
-            if (
-              conversation.audience.every((principal) =>
-                principalEntitledToScope(principal, artifact.ownerScopeId, scopeId, resolution.orgScopeId),
-              )
-            )
-              return true;
-            readableHandles ??= await deps.acl.handlesForAudience(
-              conversation.audience,
-              scopeId,
-              resolution.orgScopeId,
-              principalEntitledToScope,
-            );
-            return readableHandles.some(
-              (handle) => handle.ownerScopeId === artifact.ownerScopeId && handle.ownerPath === artifact.path,
-            );
-          };
           return rehydrateFoldImages(
             messages,
             async (artifactRef, remainingBytes) => {

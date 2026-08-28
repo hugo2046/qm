@@ -324,6 +324,7 @@ export interface App {
   authorizesCapabilityScope(
     claims: Pick<CapabilityClaims, "actorId" | "scopeId" | "scopeVersion" | "botActor" | "liveActor" | "members">,
   ): Promise<boolean>;
+  setFileEnabledForViewer(id: string, principalId: string, enabled: boolean): Promise<boolean>;
   openFileForViewer(id: string, principalId: string): Promise<OpenedFile | null>;
   grant(g: Grant): Promise<void>;
   revokeGrant(ownerScopeId: ScopeId, ref: string, granteeScopeId: ScopeId, revokedBy: string): Promise<void>;
@@ -584,6 +585,7 @@ interface FileListItem {
   createdAt: number;
   createdInScope?: ScopeId;
   openable: boolean;
+  canManage?: boolean;
 }
 
 export interface FileListPage {
@@ -633,7 +635,7 @@ export function toFileItem(a: FileArtifact): FileListItem {
     direction: a.direction,
     createdAt: a.createdAt,
     ...(a.createdInScope ? { createdInScope: a.createdInScope } : {}),
-    openable: a.blobKey != null,
+    openable: a.enabled && a.blobKey != null,
   };
 }
 

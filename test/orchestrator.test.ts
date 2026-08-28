@@ -19,6 +19,7 @@ import { encodeRef, serviceCredRef } from "../src/acl/resource-ref.ts";
 import type { AclStore } from "../src/acl/acl-store.ts";
 import type { ScopeId } from "../src/types.ts";
 import type { SecurityScreener } from "../src/security/security-screener.ts";
+import { artifactPath, fileArtifactId } from "../src/files/file-artifact-store.ts";
 
 function freshApp(overrides: Partial<Config> = {}, securityScreener?: SecurityScreener) {
   const config = testConfig({
@@ -45,6 +46,121 @@ function spyProvisioning(sandbox: Sandbox) {
 }
 
 const internalActor = { externalId: "U1" };
+
+for (const sharedScope of ["team", "channel"] as const) {
+  test(`an unchanged ${sharedScope} grant remains readable with source-asserted membership`, async () => {
+    const built = freshApp();
+    const id = fileArtifactId("asserted-team", "in", 0);
+    const path = artifactPath(id, "notes.txt");
+    await built.files.put({
+      id,
+      ownerScopeId: "personal:U1",
+      createdBy: "U1",
+      name: "notes.txt",
+      path,
+      mimetype: "text/plain",
+      data: Buffer.from("team artifact"),
+      direction: "in",
+    });
+    await built.acl.grant({
+      ownerScopeId: "personal:U1",
+      ref: path,
+      granteeScopeId: sharedScope === "team" ? "team:T1" : "channel:C1",
+      permission: "read",
+      grantedBy: "U1",
+    });
+    const result = await built.app.turn({
+      surface: "test",
+      actor: { externalId: "U2", teamIds: ["T1"] },
+      conversation:
+        sharedScope === "team"
+          ? { kind: "dm", threadRef: "valid-team-share" }
+          : { kind: "channel", channelRef: "C1", threadRef: "valid-channel-share", audience: [{ externalId: "U2" }] },
+      text: "!read shared/notes.txt",
+    });
+    assert.equal(result.status, "ok", result.reason);
+    assert.equal(result.reply, "team artifact");
+    if (sharedScope === "team") {
+      const next = await built.app.turn({
+        surface: "test",
+        actor: { externalId: "U2", teamIds: [] },
+        conversation: { kind: "dm", threadRef: "valid-team-share" },
+        text: "!read shared/notes.txt",
+      });
+      assert.equal(next.status, "ok", next.reason);
+      assert.match(next.reply ?? "", /no file/);
+    }
+  });
+}
+
+for (const revocation of ["grant", "identity", "membership", "none"] as const) {
+  test(`an in-flight artifact read rechecks ${revocation} authorization after restore`, async () => {
+    const built = freshApp();
+    const owner = scopeId("personal", "U1");
+    const grantee = scopeId("personal", "U2");
+    const id = fileArtifactId(`revocation:${revocation}`, "in", 0);
+    const path = artifactPath(id, "notes.txt");
+    await built.files.put({
+      id,
+      ownerScopeId: owner,
+      createdBy: "U1",
+      name: "notes.txt",
+      path,
+      mimetype: "text/plain",
+      data: Buffer.from("private artifact"),
+      direction: "in",
+    });
+    await built.acl.grant({
+      ownerScopeId: owner,
+      ref: path,
+      granteeScopeId: grantee,
+      permission: "read",
+      grantedBy: "U1",
+    });
+    if (revocation === "membership") {
+      await built.directory.replace([{ principalId: "U2", displayName: "Grantee", type: "internal" }]);
+      await built.directory.replaceChannels(
+        [{ channelId: "C1", name: "private", isPrivate: true }],
+        [{ channelId: "C1", principalId: "U2" }],
+      );
+    }
+    const resolve = built.files.resolveByOwnerPaths.bind(built.files);
+    let revoked = false;
+    built.files.resolveByOwnerPaths = async (refs) => {
+      if (!revoked) {
+        revoked = true;
+        await built.files.setEnabled(id, false);
+        if (revocation === "grant") {
+          await built.acl.revoke(owner, path, grantee, "U1");
+          await built.acl.grant({
+            ownerScopeId: owner,
+            ref: path,
+            granteeScopeId: "personal:U3",
+            permission: "read",
+            grantedBy: "U1",
+          });
+        } else if (revocation === "identity") await built.identity.deactivate("U2");
+        else if (revocation === "membership")
+          await built.directory.replaceChannels([{ channelId: "C1", name: "private", isPrivate: true }], []);
+        await built.files.setEnabled(id, true);
+      }
+      return resolve(refs);
+    };
+    const result = await built.app.turn({
+      surface: "test",
+      actor: { externalId: "U2", teamIds: ["T1"] },
+      conversation:
+        revocation === "membership"
+          ? { kind: "channel", channelRef: "C1", threadRef: "revocation:membership", audience: [{ externalId: "U2" }] }
+          : { kind: "dm", threadRef: `revocation:${revocation}` },
+      text: "!read shared/notes.txt",
+    });
+    assert.equal(result.status, "ok", result.reason);
+    assert.equal(revoked, true);
+    if (revocation === "none") assert.equal(result.reply, "private artifact");
+    else assert.match(result.reply ?? "", /no file/);
+  });
+}
 
 function dm(text: string, extra: Partial<TurnRequest> = {}): TurnRequest {
   return {

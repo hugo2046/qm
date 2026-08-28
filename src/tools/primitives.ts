@@ -40,7 +40,12 @@ import type { AclStore } from "../acl/acl-store.ts";
 import type { AuditLog } from "../audit/audit-log.ts";
 import { mimeFromName } from "../core/attachments.ts";
 import { swallow } from "../util/errors.ts";
-import { fileArtifactId, isArtifactPath, type FileArtifactStore } from "../files/file-artifact-store.ts";
+import {
+  fileArtifactId,
+  isArtifactPath,
+  type FileArtifact,
+  type FileArtifactStore,
+} from "../files/file-artifact-store.ts";
 import { putMiniapp, type MiniappInput, type MiniappResult, type MiniappStore } from "../miniapps/miniapp.ts";
 import type { ScopedConfigStore } from "../resolution/config-store.ts";
 import { MEMORY_FILE, type MemoryService } from "../memory/memory-service.ts";
@@ -397,6 +402,7 @@ export interface ToolContextDeps {
   acl: AclStore;
   files?: FileArtifactStore;
   miniapps?: MiniappStore;
+  mayReadArtifact?: (artifact: FileArtifact) => Promise<boolean>;
   auditLog?: AuditLog;
   createdBy: string;
   publicWebUrl?: string;
@@ -494,7 +500,7 @@ export function createToolContext(deps: ToolContextDeps): ToolContext {
     // Re-assert the tuple: the (owner_scope_id, path) index isn't unique and
     // neither implementation orders results.
     const row = rows.find((r) => r.ownerScopeId === ownerScopeId && r.path === ownerPath);
-    if (!row) return null;
+    if (!row || !(await deps.mayReadArtifact?.(row))) return null;
     const opened = await deps.files.open(row.id);
     if (!opened) return null;
     // The advertised size can be absent on some backends (fails open at 0), so

@@ -13,7 +13,9 @@
     "test": "NODE_ENV=test ALLOW_UNSIGNED_TEST_IDENTITY=1 node --test"
   },
   "devDependencies": {
+    "@types/jsdom": "^28.0.3",
     "@types/node": "^24.0.0",
+    "jsdom": "^29.1.1",
     "typescript": "^5.8.2"
   }
 }

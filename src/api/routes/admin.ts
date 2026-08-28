@@ -9,7 +9,13 @@ import {
 } from "./admin/scope-config.ts";
 import { egress, listAdminAudit, listAdminErrors, listAdminRuns, metrics } from "./admin/observability.ts";
 import { getAdminSession, getAdminSessionLlm, listAdminSessions, listAdminShadowDeliveries } from "./admin/sessions.ts";
-import { downloadAdminFile, listAdminFiles, readAdminFile, uploadAdminFile } from "./admin/files.ts";
+import {
+  changeAdminFileStatus,
+  downloadAdminFile,
+  listAdminFiles,
+  readAdminFile,
+  uploadAdminFile,
+} from "./admin/files.ts";
 import { archiveAdminSkill, getAdminSkill, listAdminArtifacts, putAdminCronDestination } from "./admin/artifacts.ts";
 import { getAdminMemory, listMemoryScopes, putAdminMemory } from "./admin/memory.ts";
 import { listSandboxRoutes, migrateSandboxScope } from "./admin/sandbox.ts";
@@ -94,6 +100,8 @@ const routes: ReadonlyArray<Route<ApiCtx>> = [
   { method: "GET", path: "/v1/admin/files/download", auth: "either", handle: downloadAdminFile },
   { method: "POST", path: "/v1/admin/files/upload", auth: "either", handle: uploadAdminFile },
   { method: "GET", path: "/v1/admin/files", auth: "either", handle: listAdminFiles },
+  { method: "DELETE", path: "/v1/admin/files/:id", auth: "source", handle: changeAdminFileStatus },
+  { method: "POST", path: "/v1/admin/files/:id/restore", auth: "source", handle: changeAdminFileStatus },
   { method: "GET", path: "/v1/admin/errors", auth: "either", handle: listAdminErrors },
   { method: "GET", path: "/v1/admin/audit", auth: "either", handle: listAdminAudit },
   { method: "GET", path: "/v1/admin/security/flags", auth: "either", handle: listSecurityFlags },

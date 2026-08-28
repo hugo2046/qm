@@ -9,6 +9,7 @@ import {
 } from "../src/files/file-artifact-store.ts";
 import { createMemoryDurableByteStore } from "../src/files/durable-byte-store.ts";
 import { scopeId } from "../src/types.ts";
+import { createAuditLog } from "../src/audit/audit-log.ts";
 import { createIdentityService } from "../src/identity/identity-service.ts";
 
 const ORG = "default-org";
@@ -269,4 +270,90 @@ test("scoped file listing pages within the requested context", async () => {
     [shared!.id],
   );
   assert.equal(page.nextCursor, undefined, "unrelated files do not create a misleading next page");
+});
+
+test("personal lifecycle preserves grants, excludes shared trash, and audits each transition once", async () => {
+  const files = createMemoryFileArtifactStore(createMemoryDurableByteStore());
+  const acl = createAclStore();
+  const identity = createIdentityService();
+  const auditLog = createAuditLog();
+  const app = createApp({ files, acl, identity, auditLog } as unknown as AppDeps);
+  const owner = scopeId("personal", "U1");
+  const grantee = scopeId("personal", "U2");
+  await files.put({
+    id: "mine",
+    ownerScopeId: owner,
+    createdBy: "U1",
+    name: "mine.png",
+    path: "mine.png",
+    mimetype: "image/png",
+    data: PNG,
+    direction: "out",
+  });
+  await acl.grant({
+    ownerScopeId: owner,
+    ref: "mine.png",
+    granteeScopeId: grantee,
+    permission: "write",
+    grantedBy: "U1",
+  });
+  assert.equal((await app.listFilesForViewer("U1")).owned[0]?.canManage, true);
+  assert.equal((await app.listFilesForViewer("U2")).shared[0]?.canManage, false);
+  assert.equal(await app.setFileEnabledForViewer("mine", "U2", false), false);
+  assert.equal(await app.setFileEnabledForViewer("mine", "U1", false), true);
+  assert.equal(await app.setFileEnabledForViewer("mine", "U1", false), true);
+  assert.equal(await app.openFileForViewer("mine", "U1"), null);
+  assert.equal(await app.openFileForViewer("mine", "U2"), null);
+  assert.deepEqual((await app.listFilesForViewer("U1")).owned, []);
+  const trash = await app.listFilesForViewer("U1", { enabled: false });
+  assert.equal(trash.owned[0]?.id, "mine");
+  assert.equal(trash.owned[0]?.canManage, true);
+  assert.equal(trash.owned[0]?.openable, false);
+  assert.deepEqual(await app.listFilesForViewer("U2", { enabled: false }), { owned: [], shared: [] });
+  assert.equal(await app.setFileEnabledForViewer("mine", "U2", true), false);
+  assert.equal(await app.setFileEnabledForViewer("mine", "U1", true), true);
+  assert.equal(await app.setFileEnabledForViewer("mine", "U1", true), true);
+  assert.deepEqual(await drain((await app.openFileForViewer("mine", "U2"))!.stream), PNG);
+  await app.setFileEnabledForViewer("mine", "U1", false);
+  await acl.revoke(owner, "mine.png", grantee, "U1");
+  await app.setFileEnabledForViewer("mine", "U1", true);
+  assert.equal(await app.openFileForViewer("mine", "U2"), null);
+  assert.deepEqual(
+    (await auditLog.events()).map((event) => [event.action, event.principalId, event.scopeLabel]),
+    [
+      ["file.trash", "U1", owner],
+      ["file.restore", "U1", owner],
+      ["file.trash", "U1", owner],
+      ["file.restore", "U1", owner],
+    ],
+  );
+});
+
+test("personal lifecycle never manages organization, team, or channel ownership and rejects inactive owners", async () => {
+  const files = createMemoryFileArtifactStore(createMemoryDurableByteStore());
+  const identity = createIdentityService();
+  const app = createApp({ files, acl: createAclStore(), identity } as unknown as AppDeps);
+  for (const ownerScopeId of [scopeId("org", ORG), scopeId("team", "T1"), channel, scopeId("personal", "U1")]) {
+    await files.put({
+      id: ownerScopeId,
+      ownerScopeId,
+      createdBy: "U1",
+      name: "file",
+      path: ownerScopeId,
+      mimetype: "text/plain",
+      data: PNG,
+      direction: "out",
+    });
+  }
+  const page = await app.listFilesForViewer("U1");
+  assert.equal(page.owned.find((file) => file.id === scopeId("org", ORG))?.canManage, false);
+  for (const id of [scopeId("org", ORG), scopeId("team", "T1"), channel]) {
+    assert.equal(await app.setFileEnabledForViewer(id, "U1", false), false);
+    await files.setEnabled(id, false);
+  }
+  assert.deepEqual((await app.listFilesForViewer("U1", { enabled: false })).owned, []);
+  await identity.deactivate("U1");
+  assert.equal(await app.setFileEnabledForViewer("personal:U1", "U1", false), false);
+  assert.deepEqual(await app.listFilesForViewer("U1", { enabled: false }), { owned: [], shared: [] });
+  assert.equal(await app.setFileEnabledForViewer("missing", "U1", true), false);
 });

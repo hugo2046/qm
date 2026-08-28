@@ -2,7 +2,12 @@ import assert from "node:assert/strict";
 import { Readable } from "node:stream";
 import { test } from "node:test";
 import { loadTapeImage } from "../src/core/orchestrator.ts";
-import type { FileArtifact, FileArtifactStore } from "../src/files/file-artifact-store.ts";
+import { createMemoryDurableByteStore } from "../src/files/durable-byte-store.ts";
+import {
+  createMemoryFileArtifactStore,
+  type FileArtifact,
+  type FileArtifactStore,
+} from "../src/files/file-artifact-store.ts";
 
 const artifact = (sizeBytes: number): FileArtifact =>
   ({
@@ -62,4 +67,26 @@ test("tape image loader enforces current artifact authorization before opening b
   } as unknown as FileArtifactStore;
   assert.equal(await loadTapeImage(store, "a1", 2, () => false), null);
   assert.equal(opens, 0);
+});
+
+test("tape image reload rejects trash and restores the same bytes with current authorization", async () => {
+  const files = createMemoryFileArtifactStore(createMemoryDurableByteStore());
+  const data = Buffer.from([0x89, 0x50, 0x4e, 0x47]);
+  await files.put({
+    id: "image",
+    ownerScopeId: "personal:U1",
+    createdBy: "U1",
+    name: "image.png",
+    path: "image.png",
+    mimetype: "image/png",
+    data,
+    direction: "in",
+  });
+  const before = await loadTapeImage(files, "image", 10, () => true);
+  assert.deepEqual(before, { data: data.toString("base64"), mimeType: "image/png", sizeBytes: data.length });
+  await files.setEnabled("image", false);
+  assert.equal(await loadTapeImage(files, "image", 10, () => true), null);
+  await files.setEnabled("image", true);
+  assert.deepEqual(await loadTapeImage(files, "image", 10, () => true), before);
+  assert.equal(await loadTapeImage(files, "image", 10, () => false), null);
 });

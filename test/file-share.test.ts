@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createToolContext } from "../src/tools/primitives.ts";
+import { createToolContext, type ToolContextDeps } from "../src/tools/primitives.ts";
 import { createLocalWorkspaceStore } from "../src/workspace/workspace-store.ts";
 import { createAclStore } from "../src/acl/acl-store.ts";
 import { artifactPath, createMemoryFileArtifactStore, fileArtifactId } from "../src/files/file-artifact-store.ts";
@@ -325,7 +325,7 @@ test("a viewer-uploaded artifact (artifacts/<id>/<name>) is readable through its
   const handles = await acl.handlesForAudience([person("U2")], grantee, "org:o", principalEntitledToScope);
   assert.equal(handles.length, 1, "the grant materializes as a handle");
 
-  const ctx = createToolContext({
+  const contextDeps: ToolContextDeps = {
     sandbox: memSandbox().sandbox,
     provision: async () => ({ id: "h", rootDir: "/workspace" }) as SandboxHandle,
     layers: [{ scopeId: grantee, mountPath: "", mode: "rw" }],
@@ -334,13 +334,57 @@ test("a viewer-uploaded artifact (artifacts/<id>/<name>) is readable through its
     grantedHandles: handles,
     workspace,
     files,
+    mayReadArtifact: async (artifact) =>
+      (await acl.handlesFor([grantee])).some(
+        (handle) => handle.ownerScopeId === artifact.ownerScopeId && handle.ownerPath === artifact.path,
+      ),
     deploy: {} as never,
     acl,
     createdBy: "U2",
-  });
+  };
+  const ctx = createToolContext(contextDeps);
+  const { mayReadArtifact, ...withoutAuthorization } = contextDeps;
+  assert.ok(mayReadArtifact);
+  assert.equal((await createToolContext(withoutAuthorization).read(handles[0]!.handlePath)).content, null);
   const got = await ctx.read(handles[0]!.handlePath);
   assert.equal(got.content, "hello from the upload");
   assert.equal(got.sourceScopeId, owner);
+  await workspace.write(owner, path, "a workspace copy must not bypass trash");
+  await files.setEnabled(id, false);
+  assert.equal((await ctx.read(handles[0]!.handlePath)).content, null);
+  await files.setEnabled(id, true);
+  assert.equal((await ctx.read(handles[0]!.handlePath)).content, "hello from the upload");
+  await files.setEnabled(id, false);
+  await acl.revoke(owner, path, grantee, "U1");
+  await files.setEnabled(id, true);
+  assert.deepEqual(await acl.handlesFor([grantee]), []);
+  await acl.grant({
+    ownerScopeId: owner,
+    ref: path,
+    granteeScopeId: "personal:U3",
+    permission: "read",
+    grantedBy: "U1",
+  });
+  const replacementId = fileArtifactId("replacement", "in", 0);
+  const replacementPath = artifactPath(replacementId, "notes.txt");
+  await files.put({
+    id: replacementId,
+    ownerScopeId: "personal:U3",
+    createdBy: "U3",
+    name: "notes.txt",
+    path: replacementPath,
+    mimetype: "text/plain",
+    data: Buffer.from("another file with the same handle name"),
+    direction: "in",
+  });
+  await acl.grant({
+    ownerScopeId: "personal:U3",
+    ref: replacementPath,
+    granteeScopeId: grantee,
+    permission: "read",
+    grantedBy: "U3",
+  });
+  assert.equal((await ctx.read(handles[0]!.handlePath)).content, null);
 });
 
 test("a workspace-backed share is never served from a stale artifact snapshot", async () => {

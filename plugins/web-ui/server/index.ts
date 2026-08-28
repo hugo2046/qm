@@ -1355,8 +1355,22 @@ const apiRoutes: readonly WebRoute[] = [
       if (cursor) qs.set("cursor", cursor);
       const scope = url.searchParams.get("scope");
       if (scope) qs.set("scope", scope);
+      const status = url.searchParams.get("status");
+      if (status) qs.set("status", status);
       return relayCore(res, "GET", `/v1/files?${qs.toString()}`);
     },
+  },
+  {
+    method: "DELETE",
+    path: "/api/files/:id",
+    handle: async ({ res, user, params }) =>
+      relayCore(res, "DELETE", `/v1/files/${encodeURIComponent(params.id!)}?viewer=${encodeURIComponent(user)}`),
+  },
+  {
+    method: "POST",
+    path: "/api/files/:id/restore",
+    handle: async ({ res, user, params }) =>
+      relayCore(res, "POST", `/v1/files/${encodeURIComponent(params.id!)}/restore?viewer=${encodeURIComponent(user)}`),
   },
   {
     method: "GET",

@@ -127,7 +127,10 @@ export function createPostgresFileArtifactStore(
       const cursor = opts?.cursor ? decodeCursor(opts.cursor) : null;
       const params: unknown[] = [scopes as string[]];
       const filters = ["owner_scope_id = ANY($1::text[])"];
-      if (!opts?.includeDisabled) filters.push("enabled = TRUE");
+      if (opts?.enabled !== undefined) {
+        params.push(opts.enabled);
+        filters.push(`enabled = $${params.length}::boolean`);
+      } else if (!opts?.includeDisabled) filters.push("enabled = TRUE");
       if (opts?.createdInScope != null) {
         params.push(opts.createdInScope);
         filters.push(`created_in_scope = $${params.length}::text`);
@@ -150,6 +153,11 @@ export function createPostgresFileArtifactStore(
       return { files: page, ...(nextCursor ? { nextCursor } : {}) };
     },
 
+    async listOwnerScopes() {
+      const rows = await q("SELECT DISTINCT owner_scope_id FROM file_artifacts");
+      return rows.map((row) => row.owner_scope_id as ScopeId);
+    },
+
     async resolveByOwnerPaths(refs) {
       if (refs.length === 0) return [];
       const owners = refs.map((r) => r.ownerScopeId as string);
@@ -164,7 +172,11 @@ export function createPostgresFileArtifactStore(
     },
 
     async setEnabled(id, enabled) {
-      await query("UPDATE file_artifacts SET enabled = $2, updated_at = $3 WHERE id = $1", [id, enabled, Date.now()]);
+      const result = await query(
+        "UPDATE file_artifacts SET enabled = $2, updated_at = $3 WHERE id = $1 AND enabled IS DISTINCT FROM $2",
+        [id, enabled, Date.now()],
+      );
+      return result.rowCount > 0;
     },
 
     async delete(id) {

@@ -196,3 +196,62 @@ test("delete removes the ROW only — bytes shared with another row stay openabl
   const back = await drain(store, "in");
   assert.deepEqual(back, PNG, "the surviving row's bytes are intact (no inline byte delete)");
 });
+
+test("trash filtering happens before pagination and preserves mixed includeDisabled queries", async () => {
+  const store = createMemoryFileArtifactStore(createMemoryDurableByteStore());
+  assert.deepEqual(await store.listOwnerScopes(), []);
+  for (const [id, createdAt] of [
+    ["a", 100],
+    ["b", 200],
+    ["c", 300],
+    ["d", 400],
+  ] as const) {
+    await store.put(put({ id, createdAt }));
+  }
+  await store.setEnabled("a", false);
+  await store.setEnabled("c", false);
+  await store.put(put({ id: "other", ownerScopeId: other }));
+  await store.setEnabled("other", false);
+  assert.deepEqual((await store.listOwnerScopes()).sort(), [owner, other].sort());
+  const first = await store.listOwnedByScopes([owner], { enabled: false, limit: 1 });
+  assert.deepEqual(
+    first.files.map((file) => file.id),
+    ["c"],
+  );
+  assert.ok(first.nextCursor);
+  const second = await store.listOwnedByScopes([owner], { enabled: false, limit: 1, cursor: first.nextCursor });
+  assert.deepEqual(
+    second.files.map((file) => file.id),
+    ["a"],
+  );
+  assert.equal(second.nextCursor, undefined);
+  assert.deepEqual(
+    (await store.listOwnedByScopes([owner], { enabled: true })).files.map((file) => file.id),
+    ["d", "b"],
+  );
+  assert.equal((await store.listOwnedByScopes([owner], { includeDisabled: true })).files.length, 4);
+  assert.deepEqual(
+    (await store.listOwnedByScopes([owner], { enabled: false, includeDisabled: true })).files.map((file) => file.id),
+    ["c", "a"],
+  );
+});
+
+test("setEnabled reports only actual transitions and retains the bytes shared by other files", async () => {
+  const store = createMemoryFileArtifactStore(createMemoryDurableByteStore());
+  const first = (await store.put(put({ id: "first" }))).artifact;
+  await store.put(put({ id: "second" }));
+  assert.equal(await store.setEnabled("first", false), true);
+  const trashed = await store.get("first", { includeDisabled: true });
+  assert.equal(await store.setEnabled("first", false), false);
+  assert.equal((await store.get("first", { includeDisabled: true }))?.updatedAt, trashed?.updatedAt);
+  assert.equal(await store.open("first"), null);
+  assert.deepEqual(await drain(store, "second"), PNG);
+  assert.equal(await store.setEnabled("first", true), true);
+  assert.equal(await store.setEnabled("first", true), false);
+  const restored = await store.get("first");
+  assert.equal(restored?.id, first.id);
+  assert.equal(restored?.blobKey, first.blobKey);
+  assert.equal(restored?.createdAt, first.createdAt);
+  assert.deepEqual(await drain(store, "first"), PNG);
+  assert.equal(await store.setEnabled("missing", false), false);
+});

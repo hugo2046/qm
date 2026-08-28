@@ -1,11 +1,12 @@
 import { parseScopeId } from "../../../types.ts";
 import { ByteSourceTooLargeError } from "../../../files/durable-byte-store.ts";
+import { setFileEnabled } from "../../../files/file-lifecycle.ts";
 import { fileArtifactId } from "../../../files/file-artifact-store.ts";
 import { MAX_ATTACHMENT_BYTES, mimeFromName, safeAttachmentName } from "../../../core/attachments.ts";
 import { contentDispositionAttachment, contentTypeWithUtf8Charset, pipeToResponse, sendJson } from "../../http.ts";
 import { audit, authorizeAdmin, requireScopedAdmin } from "../shared.ts";
 import { type ApiCtx } from "../route.ts";
-import { discoverScopes, FILES_PAGE_SIZE } from "./common.ts";
+import { FILES_PAGE_SIZE } from "./common.ts";
 
 const FILE_PREVIEW_MAX_BYTES = 256 * 1024;
 const FILES_LIST_MAX = 2000;
@@ -79,14 +80,17 @@ export async function downloadAdminFile(ctx: ApiCtx): Promise<void> {
 }
 
 export async function listAdminFiles(ctx: ApiCtx): Promise<void> {
-  const { res, app, deps } = ctx;
+  const { res, deps } = ctx;
   const authz = await requireScopedAdmin(ctx);
   if (!authz) return;
   const { actor, scope } = authz;
+  const status = ctx.url.searchParams.get("status") ?? "active";
+  if (status !== "active" && status !== "trash")
+    return sendJson(res, 400, { error: "bad_request", message: "status must be active or trash" });
   audit(deps, { principalId: actor.id, action: "files.read", resource: "files", scopeLabel: scope });
   if (!deps.files) return sendJson(res, 200, { scopeId: scope, files: [] });
   const orgWide = parseScopeId(scope).kind === "org";
-  const scopes = orgWide ? [...(await discoverScopes(app, deps)).keys()] : [scope];
+  const scopes = orgWide ? await deps.files.listOwnerScopes() : [scope];
   const files: Array<{
     id: string;
     scopeId: string;
@@ -100,7 +104,11 @@ export async function listAdminFiles(ctx: ApiCtx): Promise<void> {
   }> = [];
   let cursor: string | undefined;
   do {
-    const page = await deps.files.listOwnedByScopes(scopes, { limit: FILES_PAGE_SIZE, ...(cursor ? { cursor } : {}) });
+    const page = await deps.files.listOwnedByScopes(scopes, {
+      enabled: status === "active",
+      limit: FILES_PAGE_SIZE,
+      ...(cursor ? { cursor } : {}),
+    });
     for (const a of page.files) {
       files.push({
         id: a.id,
@@ -111,7 +119,7 @@ export async function listAdminFiles(ctx: ApiCtx): Promise<void> {
         size: a.sizeBytes,
         direction: a.direction,
         createdAt: a.createdAt,
-        openable: a.blobKey != null,
+        openable: a.enabled && a.blobKey != null,
       });
     }
     cursor = page.nextCursor;
@@ -174,4 +182,19 @@ export async function uploadAdminFile(ctx: ApiCtx): Promise<void> {
   } finally {
     await deps.blobTransfer.delete(blobId);
   }
+}
+
+export async function changeAdminFileStatus(ctx: ApiCtx): Promise<void> {
+  const { deps, res } = ctx;
+  if (!deps.files) return sendJson(res, 404, { error: "not_found" });
+  const artifact = await deps.files.get(ctx.params.id!, { includeDisabled: true });
+  if (!artifact) return sendJson(res, 404, { error: "not_found" });
+  const actor = await authorizeAdmin(ctx, artifact.ownerScopeId);
+  if (!actor) return;
+  if (deps.identity) {
+    await deps.identity.refresh();
+    if (!deps.identity.isInternal(deps.identity.classify(actor.id))) return sendJson(res, 403, { error: "forbidden" });
+  }
+  await setFileEnabled(deps.files, artifact, ctx.method === "POST", actor.id, deps.auditLog);
+  return sendJson(res, 200, { ok: true });
 }

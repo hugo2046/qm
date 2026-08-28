@@ -11,6 +11,8 @@ import { createMemoryConfigStore, type PersistedScopedFlag } from "../src/resolu
 import { createMemoryMap } from "../src/persistence/durable-map.ts";
 import { scopeId, type TurnRequest } from "../src/types.ts";
 import { testConfig } from "./support/test-config.ts";
+import { artifactPath, fileArtifactId } from "../src/files/file-artifact-store.ts";
+import { createResolutionService } from "../src/resolution/resolution-service.ts";
 
 const org = scopeId("org", "default-org");
 const internalActor = { externalId: "U1" };
@@ -27,6 +29,95 @@ function externalChannelTurn(surface: string): TurnRequest {
 
 function freshApp() {
   return buildApp(testConfig({ dataDir: mkdtempSync(join(tmpdir(), "esp-")) }));
+}
+
+for (const scenario of [
+  "unknown",
+  "private",
+  "off",
+  "unshared",
+  "personal",
+  "deactivated",
+  "internal-audience",
+  "org",
+] as const) {
+  test(`shared artifact reads preserve the existing audience policy: ${scenario}`, async () => {
+    const built = freshApp();
+    built.config.setExternalSlackParticipants(org, scenario !== "off");
+    await Promise.resolve();
+    const id = fileArtifactId(`external-artifact:${scenario}`, "in", 0);
+    const path = artifactPath(id, "notes.txt");
+    await built.files.put({
+      id,
+      ownerScopeId: "personal:U1",
+      createdBy: "U1",
+      name: "notes.txt",
+      path,
+      mimetype: "text/plain",
+      data: Buffer.from("channel artifact"),
+      direction: "in",
+    });
+    if (scenario !== "unshared") {
+      const grantee = scenario === "personal" ? "personal:U2" : "channel:C1";
+      await built.acl.grant({
+        ownerScopeId: "personal:U1",
+        ref: path,
+        granteeScopeId: scenario === "org" ? org : grantee,
+        permission: "read",
+        grantedBy: "U1",
+      });
+    }
+    if (scenario === "private") {
+      await built.directory.replace([{ principalId: "U2", displayName: "Member", type: "internal" }]);
+      await built.directory.replaceChannels(
+        [{ channelId: "C1", name: "external", isPrivate: true, isExternal: true }],
+        [{ channelId: "C1", principalId: "U2" }],
+      );
+    }
+    if (scenario === "deactivated") {
+      const resolve = built.files.resolveByOwnerPaths.bind(built.files);
+      built.files.resolveByOwnerPaths = async (refs) => {
+        await built.identity.deactivate("G9");
+        return resolve(refs);
+      };
+    }
+    if (scenario === "org") {
+      const resolution = await createResolutionService("default-org", built.config, built.acl).resolve(
+        {
+          kind: "channel",
+          channelRef: "C1",
+          threadRef: "external-artifact:org",
+          audience: [
+            { id: "U2", type: "internal" },
+            { id: "G9", type: "guest" },
+          ],
+        },
+        { id: "U2", type: "internal" },
+      );
+      assert.deepEqual(
+        resolution.grantedHandles.map((handle) => handle.ownerPath),
+        [path],
+      );
+    }
+    const result = await built.app.turn({
+      surface: "slack",
+      actor: { externalId: "U2" },
+      conversation: {
+        kind: "channel",
+        channelRef: "C1",
+        threadRef: `external-artifact:${scenario}`,
+        audience: [{ externalId: "U2" }, scenario === "internal-audience" ? { externalId: "U3" } : guest],
+      },
+      text: "!read shared/notes.txt",
+    });
+    if (scenario === "off") assert.equal(result.status, "refused");
+    else {
+      assert.equal(result.status, "ok", result.reason);
+      if (scenario === "unknown" || scenario === "private" || scenario === "internal-audience" || scenario === "org")
+        assert.equal(result.reply, "channel artifact");
+      else assert.match(result.reply ?? "", /no file/);
+    }
+  });
 }
 
 test("external-slack-participants: default off; the org flip is what turns it on", () => {

@@ -154,3 +154,44 @@ test("pg rows survive across store instances (no per-process cache to diverge)",
   const reader = createPostgresFileArtifactStore(URL!, createMemoryDurableByteStore());
   assert.ok(await reader.get("across"));
 });
+
+test("pg trash state is durable, filtered before paging, and changed once across instances", { skip }, async () => {
+  const bytes = createMemoryDurableByteStore();
+  const store = createPostgresFileArtifactStore(URL!, bytes);
+  for (const [id, createdAt] of [
+    ["a", 100],
+    ["b", 200],
+    ["c", 300],
+    ["d", 400],
+  ] as const) {
+    await store.put(put({ id, createdAt }));
+  }
+  await store.setEnabled("a", false);
+  await store.setEnabled("c", false);
+  const reader = createPostgresFileArtifactStore(URL!, bytes);
+  await store.put(put({ id: "other", ownerScopeId: other }));
+  await store.setEnabled("other", false);
+  assert.deepEqual((await reader.listOwnerScopes()).sort(), [owner, other].sort());
+  const first = await reader.listOwnedByScopes([owner], { enabled: false, limit: 1 });
+  assert.deepEqual(
+    first.files.map((file) => file.id),
+    ["c"],
+  );
+  assert.ok(first.nextCursor);
+  const second = await reader.listOwnedByScopes([owner], { enabled: false, limit: 1, cursor: first.nextCursor });
+  assert.deepEqual(
+    second.files.map((file) => file.id),
+    ["a"],
+  );
+  assert.equal(second.nextCursor, undefined);
+  assert.equal(await reader.get("c"), null);
+  assert.equal(await reader.open("c"), null);
+  assert.equal((await reader.listOwnedByScopes([owner], { includeDisabled: true })).files.length, 4);
+  const transitions = await Promise.all([store.setEnabled("c", true), reader.setEnabled("c", true)]);
+  assert.deepEqual(transitions.sort(), [false, true]);
+  assert.ok(await reader.open("c"));
+  const restored = await reader.get("c");
+  assert.equal(await reader.setEnabled("c", true), false);
+  assert.equal((await store.get("c"))?.updatedAt, restored?.updatedAt);
+  assert.equal(await reader.setEnabled("missing", false), false);
+});

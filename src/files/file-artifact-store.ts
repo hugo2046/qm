@@ -53,6 +53,7 @@ export interface ListOwnedOptions {
   limit?: number;
   cursor?: string;
   includeDisabled?: boolean;
+  enabled?: boolean;
   createdInScope?: ScopeId;
 }
 
@@ -65,9 +66,11 @@ export interface FileArtifactStore {
 
   listOwnedByScopes(scopes: readonly ScopeId[], opts?: ListOwnedOptions): Promise<FilePage>;
 
+  listOwnerScopes(): Promise<ScopeId[]>;
+
   resolveByOwnerPaths(refs: ReadonlyArray<{ ownerScopeId: ScopeId; path: string }>): Promise<FileArtifact[]>;
 
-  setEnabled(id: string, enabled: boolean): Promise<void>;
+  setEnabled(id: string, enabled: boolean): Promise<boolean>;
 
   delete(id: string): Promise<void>;
 }
@@ -169,13 +172,18 @@ export function createMemoryFileArtifactStore(byteStore: DurableByteStore): File
       const limit = clampLimit(opts?.limit);
       const cursor = opts?.cursor ? decodeCursor(opts.cursor) : null;
       const all = [...rows.values()]
-        .filter((r) => set.has(r.ownerScopeId) && (opts?.includeDisabled || r.enabled))
+        .filter((r) => set.has(r.ownerScopeId))
+        .filter((r) => (opts?.enabled !== undefined ? r.enabled === opts.enabled : opts?.includeDisabled || r.enabled))
         .filter((r) => opts?.createdInScope == null || r.createdInScope === opts.createdInScope)
         .filter((r) => (cursor ? afterCursor(r, cursor) : true))
         .sort((a, b) => b.createdAt - a.createdAt || idOrderDesc(a.id, b.id));
       const page = all.slice(0, limit);
       const nextCursor = all.length > limit && page.length > 0 ? encodeCursor(page[page.length - 1]!) : undefined;
       return { files: page, ...(nextCursor ? { nextCursor } : {}) };
+    },
+
+    async listOwnerScopes() {
+      return [...new Set([...rows.values()].map((row) => row.ownerScopeId))];
     },
 
     async resolveByOwnerPaths(refs) {
@@ -186,7 +194,9 @@ export function createMemoryFileArtifactStore(byteStore: DurableByteStore): File
 
     async setEnabled(id, enabled) {
       const r = rows.get(id);
-      if (r) rows.set(id, { ...r, enabled, updatedAt: Date.now() });
+      if (!r || r.enabled === enabled) return false;
+      rows.set(id, { ...r, enabled, updatedAt: Date.now() });
+      return true;
     },
 
     async delete(id) {

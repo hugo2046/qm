@@ -282,18 +282,34 @@ async function listFiles(ctx: ApiCtx): Promise<void> {
   const { res, app, url, capability, actor } = ctx;
   const viewer = capability?.actorId ?? actor?.p;
   if (!viewer) return sendJson(res, 401, { error: "capability_required" });
+  const status = url.searchParams.get("status") ?? "active";
+  if (status !== "active" && status !== "trash")
+    return sendJson(res, 400, { error: "bad_request", message: "status must be active or trash" });
   const limitRaw = url.searchParams.get("limit");
   const cursor = url.searchParams.get("cursor");
   const scope = url.searchParams.get("scope");
   const page = await app.listFilesForViewer(
     viewer,
     {
+      enabled: status === "active",
       ...(limitRaw ? { limit: Number(limitRaw) } : {}),
       ...(cursor ? { cursor } : {}),
     },
     scope ? (scope as ScopeId) : undefined,
   );
   return sendJson(res, 200, page);
+}
+
+async function changeFileStatus(ctx: ApiCtx): Promise<void> {
+  const { res, app, actor, url } = ctx;
+  const viewer = url.searchParams.get("viewer");
+  if (!viewer) return sendJson(res, 400, { error: "bad_request", message: "viewer required" });
+  if (!actor && !ctx.secret) return sendJson(res, 401, { error: "unauthorized" });
+  if (actor && actor.p !== viewer) return sendJson(res, 403, { error: "forbidden" });
+  if (!(await app.setFileEnabledForViewer(ctx.params.id!, viewer, ctx.method === "POST"))) {
+    return sendJson(res, 404, { error: "not_found" });
+  }
+  return sendJson(res, 200, { ok: true });
 }
 
 async function uploadFile(ctx: ApiCtx): Promise<void> {
@@ -1403,6 +1419,8 @@ export const surfaceRoutes: ReadonlyArray<Route<ApiCtx>> = [
   { method: "GET", path: "/v1/files/:id/content", auth: "either", handle: getFileContent },
   { method: "POST", path: "/v1/files/upload", auth: "source", handle: uploadFile },
   { method: "GET", path: "/v1/files", auth: "either", handle: listFiles },
+  { method: "DELETE", path: "/v1/files/:id", auth: "source", handle: changeFileStatus },
+  { method: "POST", path: "/v1/files/:id/restore", auth: "source", handle: changeFileStatus },
   { method: "POST", path: "/v1/sessions/:id", auth: "source", handle: patchSession },
   { method: "GET", path: "/v1/sessions", auth: "source", handle: listSessions },
   { method: "GET", path: "/v1/conversations", auth: "either", handle: listAgentConversations },
