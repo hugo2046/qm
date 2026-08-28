@@ -1,6 +1,7 @@
 import { createPgPool } from "../persistence/pg-pool.ts";
 import type { ScopeId } from "../types.ts";
 import type { DurableByteStore } from "./durable-byte-store.ts";
+import { AUDIT_LOG_SCHEMA } from "../audit/postgres-audit-schema.ts";
 import {
   clampLimit,
   decodeCursor,
@@ -64,7 +65,7 @@ export function createPostgresFileArtifactStore(
   connectionString: string,
   byteStore: DurableByteStore,
 ): FileArtifactStore {
-  const { q, query } = createPgPool(connectionString, SCHEMA);
+  const { q, query } = createPgPool(connectionString, [...AUDIT_LOG_SCHEMA, ...SCHEMA]);
 
   async function getRow(id: string): Promise<FileArtifact | null> {
     const rows = await q("SELECT * FROM file_artifacts WHERE id = $1", [id]);
@@ -171,11 +172,19 @@ export function createPostgresFileArtifactStore(
       return rows.map(rowToArtifact);
     },
 
-    async setEnabled(id, enabled) {
-      const result = await query(
-        "UPDATE file_artifacts SET enabled = $2, updated_at = $3 WHERE id = $1 AND enabled IS DISTINCT FROM $2",
-        [id, enabled, Date.now()],
-      );
+    async setEnabled(id, enabled, principalId) {
+      const update = `UPDATE file_artifacts SET enabled = $2, updated_at = $3
+        WHERE id = $1 AND enabled IS DISTINCT FROM $2 RETURNING path, owner_scope_id`;
+      const params = [id, enabled, Date.now()];
+      const result =
+        principalId === undefined
+          ? await query(update, params)
+          : await query(
+              `WITH changed AS (${update})
+               INSERT INTO audit_log(at, principal_id, action, resource, scope_label)
+               SELECT $3, $4, $5, path, owner_scope_id FROM changed RETURNING id`,
+              [...params, principalId, enabled ? "file.restore" : "file.trash"],
+            );
       return result.rowCount > 0;
     },
 

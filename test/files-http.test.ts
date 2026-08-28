@@ -273,10 +273,10 @@ test("scoped file listing pages within the requested context", async () => {
 });
 
 test("personal lifecycle preserves grants, excludes shared trash, and audits each transition once", async () => {
-  const files = createMemoryFileArtifactStore(createMemoryDurableByteStore());
+  const auditLog = createAuditLog();
+  const files = createMemoryFileArtifactStore(createMemoryDurableByteStore(), auditLog);
   const acl = createAclStore();
   const identity = createIdentityService();
-  const auditLog = createAuditLog();
   const app = createApp({ files, acl, identity, auditLog } as unknown as AppDeps);
   const owner = scopeId("personal", "U1");
   const grantee = scopeId("personal", "U2");

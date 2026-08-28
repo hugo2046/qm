@@ -582,7 +582,7 @@ export function buildApp(
       : createLocalDurableByteStore(join(config.dataDir, "docstore"));
   const files: FileArtifactStore = config.databaseUrl
     ? createPostgresFileArtifactStore(config.databaseUrl, fileBytes)
-    : createMemoryFileArtifactStore(fileBytes);
+    : createMemoryFileArtifactStore(fileBytes, auditLog);
   const miniapps: MiniappStore = artifactMap<MiniappRecord>("miniapps");
   const baseMemory: MemoryService = config.databaseUrl
     ? createPostgresMemoryService(config.databaseUrl)

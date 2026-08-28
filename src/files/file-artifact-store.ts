@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import type { Readable } from "node:stream";
 import type { ScopeId } from "../types.ts";
 import type { ByteSource, DurableByteStore } from "./durable-byte-store.ts";
+import { createAuditLog, type AuditLog } from "../audit/audit-log.ts";
 
 function idOrderDesc(a: string, b: string): number {
   if (a < b) return 1;
@@ -70,7 +71,7 @@ export interface FileArtifactStore {
 
   resolveByOwnerPaths(refs: ReadonlyArray<{ ownerScopeId: ScopeId; path: string }>): Promise<FileArtifact[]>;
 
-  setEnabled(id: string, enabled: boolean): Promise<boolean>;
+  setEnabled(id: string, enabled: boolean, principalId?: string): Promise<boolean>;
 
   delete(id: string): Promise<void>;
 }
@@ -119,7 +120,10 @@ export function clampLimit(limit?: number): number {
   return Math.min(Math.floor(limit), MAX_LIMIT);
 }
 
-export function createMemoryFileArtifactStore(byteStore: DurableByteStore): FileArtifactStore {
+export function createMemoryFileArtifactStore(
+  byteStore: DurableByteStore,
+  auditLog: AuditLog = createAuditLog(),
+): FileArtifactStore {
   const rows = new Map<string, FileArtifact>();
 
   return {
@@ -192,10 +196,20 @@ export function createMemoryFileArtifactStore(byteStore: DurableByteStore): File
       return [...rows.values()].filter((r) => r.enabled && want.has(`${r.ownerScopeId}\0${r.path}`));
     },
 
-    async setEnabled(id, enabled) {
+    async setEnabled(id, enabled, principalId) {
       const r = rows.get(id);
       if (!r || r.enabled === enabled) return false;
-      rows.set(id, { ...r, enabled, updatedAt: Date.now() });
+      const at = Date.now();
+      if (principalId !== undefined) {
+        auditLog.record({
+          at,
+          principalId,
+          action: enabled ? "file.restore" : "file.trash",
+          resource: r.path,
+          scopeLabel: r.ownerScopeId,
+        });
+      }
+      rows.set(id, { ...r, enabled, updatedAt: at });
       return true;
     },
 

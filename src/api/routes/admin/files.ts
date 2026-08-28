@@ -1,6 +1,5 @@
 import { parseScopeId } from "../../../types.ts";
 import { ByteSourceTooLargeError } from "../../../files/durable-byte-store.ts";
-import { setFileEnabled } from "../../../files/file-lifecycle.ts";
 import { fileArtifactId } from "../../../files/file-artifact-store.ts";
 import { MAX_ATTACHMENT_BYTES, mimeFromName, safeAttachmentName } from "../../../core/attachments.ts";
 import { contentDispositionAttachment, contentTypeWithUtf8Charset, pipeToResponse, sendJson } from "../../http.ts";
@@ -195,6 +194,6 @@ export async function changeAdminFileStatus(ctx: ApiCtx): Promise<void> {
     await deps.identity.refresh();
     if (!deps.identity.isInternal(deps.identity.classify(actor.id))) return sendJson(res, 403, { error: "forbidden" });
   }
-  await setFileEnabled(deps.files, artifact, ctx.method === "POST", actor.id, deps.auditLog);
+  await deps.files.setEnabled(artifact.id, ctx.method === "POST", actor.id);
   return sendJson(res, 200, { ok: true });
 }

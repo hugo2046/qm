@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { createAuditLog } from "../src/audit/audit-log.ts";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -254,4 +255,33 @@ test("setEnabled reports only actual transitions and retains the bytes shared by
   assert.equal(restored?.createdAt, first.createdAt);
   assert.deepEqual(await drain(store, "first"), PNG);
   assert.equal(await store.setEnabled("missing", false), false);
+});
+
+test("memory lifecycle leaves state intact when synchronous auditing fails and retries once", async () => {
+  const audit = createAuditLog();
+  let fail = true;
+  const store = createMemoryFileArtifactStore(createMemoryDurableByteStore(), {
+    ...audit,
+    record(event) {
+      if (fail) throw new Error("injected lifecycle audit failure");
+      audit.record(event);
+    },
+  });
+  const file = (await store.put(put({ id: "audited" }))).artifact;
+  for (const enabled of [false, true]) {
+    fail = true;
+    const before = await store.get(file.id, { includeDisabled: true });
+    const count = (await audit.events()).length;
+    await assert.rejects(store.setEnabled(file.id, enabled, "operator"), /injected lifecycle audit failure/);
+    assert.deepEqual(await store.get(file.id, { includeDisabled: true }), before);
+    assert.equal((await audit.events()).length, count);
+    fail = false;
+    assert.equal(await store.setEnabled(file.id, enabled, "operator"), true);
+    assert.equal(await store.setEnabled(file.id, enabled, "another-operator"), false);
+    const events = await audit.events();
+    assert.equal(events.length, count + 1);
+    assert.equal(events.at(-1)?.principalId, "operator");
+    assert.equal(events.at(-1)?.action, enabled ? "file.restore" : "file.trash");
+    assert.equal(events.at(-1)?.at, (await store.get(file.id, { includeDisabled: true }))?.updatedAt);
+  }
 });

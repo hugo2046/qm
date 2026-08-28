@@ -2,6 +2,7 @@ import { test, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { createMemoryDurableByteStore } from "../src/files/durable-byte-store.ts";
 import { createPostgresFileArtifactStore } from "../src/files/postgres-file-artifact-store.ts";
+import { createPostgresAuditLog } from "../src/admin/postgres-audit-log.ts";
 import { fileArtifactId, type PutFileInput } from "../src/files/file-artifact-store.ts";
 import { scopeId } from "../src/types.ts";
 
@@ -17,6 +18,8 @@ beforeEach(async () => {
   const pg = (await import("pg")).default;
   const p = new pg.Pool({ connectionString: URL });
   await p.query("DROP TABLE IF EXISTS file_artifacts CASCADE");
+  await p.query("DROP TABLE IF EXISTS audit_log CASCADE");
+  await p.query("DROP TABLE IF EXISTS audit_events CASCADE");
   await p.end();
 });
 
@@ -194,4 +197,85 @@ test("pg trash state is durable, filtered before paging, and changed once across
   assert.equal(await reader.setEnabled("c", true), false);
   assert.equal((await store.get("c"))?.updatedAt, restored?.updatedAt);
   assert.equal(await reader.setEnabled("missing", false), false);
+});
+
+test(
+  "pg lifecycle audit failures roll back state and retries commit one event across instances",
+  { skip },
+  async () => {
+    const pg = (await import("pg")).default;
+    const pool = new pg.Pool({ connectionString: URL! });
+    const bytes = createMemoryDurableByteStore();
+    const store = createPostgresFileArtifactStore(URL!, bytes);
+    const file = (await store.put(put({ id: "audited", path: "p/audited" }))).artifact;
+    const audit = createPostgresAuditLog(URL!);
+    await audit.events();
+    try {
+      await pool.query(`CREATE FUNCTION reject_file_lifecycle_audit() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN RAISE EXCEPTION 'injected lifecycle audit failure'; END $$`);
+      await pool.query(`CREATE TRIGGER reject_file_lifecycle_audit BEFORE INSERT ON audit_log
+      FOR EACH ROW EXECUTE FUNCTION reject_file_lifecycle_audit()`);
+      let count = 0;
+      for (const enabled of [false, true]) {
+        await pool.query("ALTER TABLE audit_log ENABLE TRIGGER reject_file_lifecycle_audit");
+        const before = await store.get(file.id, { includeDisabled: true });
+        await assert.rejects(store.setEnabled(file.id, enabled, "U1"), /injected lifecycle audit failure/);
+        const reader = createPostgresFileArtifactStore(URL!, bytes);
+        assert.deepEqual(await reader.get(file.id, { includeDisabled: true }), before);
+        assert.equal((await createPostgresAuditLog(URL!).events()).length, count);
+
+        await pool.query("ALTER TABLE audit_log DISABLE TRIGGER reject_file_lifecycle_audit");
+        const changed = await Promise.all([
+          store.setEnabled(file.id, enabled, "U1"),
+          reader.setEnabled(file.id, enabled, "admin"),
+        ]);
+        assert.equal(changed.filter(Boolean).length, 1);
+        const events = await createPostgresAuditLog(URL!).events();
+        assert.equal(events.length, ++count);
+        const event = events.at(-1)!;
+        const row = (await reader.get(file.id, { includeDisabled: true }))!;
+        assert.equal(row.enabled, enabled);
+        assert.deepEqual(event, {
+          at: row.updatedAt,
+          principalId: changed[0] ? "U1" : "admin",
+          action: enabled ? "file.restore" : "file.trash",
+          resource: file.path,
+          scopeLabel: file.ownerScopeId,
+        });
+        assert.equal(await reader.setEnabled(file.id, enabled, "another-admin"), false);
+        assert.equal(await reader.setEnabled("missing", enabled, "U1"), false);
+        assert.equal((await audit.events()).length, count);
+      }
+      const opened = (await store.open(file.id))!;
+      const chunks: Buffer[] = [];
+      for await (const chunk of opened.stream) chunks.push(Buffer.from(chunk));
+      assert.deepEqual(Buffer.concat(chunks), PNG);
+    } finally {
+      await pool.query("DROP TRIGGER IF EXISTS reject_file_lifecycle_audit ON audit_log");
+      await pool.query("DROP FUNCTION IF EXISTS reject_file_lifecycle_audit()");
+      await pool.end();
+    }
+  },
+);
+
+test("pg file lifecycle preserves legacy audit events before its first audited transition", { skip }, async () => {
+  const pg = (await import("pg")).default;
+  const pool = new pg.Pool({ connectionString: URL! });
+  const legacy = { at: 1, principalId: "legacy-user", action: "legacy.action", resource: "old", scopeLabel: owner };
+  try {
+    await pool.query("CREATE TABLE audit_events (id TEXT PRIMARY KEY, json JSONB NOT NULL)");
+    await pool.query("INSERT INTO audit_events(id,json) VALUES ($1,$2)", ["legacy", JSON.stringify(legacy)]);
+    const store = createPostgresFileArtifactStore(URL!, createMemoryDurableByteStore());
+    await store.put(put({ id: "migration-first" }));
+    assert.equal(await store.setEnabled("migration-first", false, "operator"), true);
+    const audit = createPostgresAuditLog(URL!);
+    const events = await audit.events();
+    assert.equal(events.length, 2);
+    assert.deepEqual(events[0], legacy);
+    assert.equal(events[1]?.action, "file.trash");
+    assert.equal((await createPostgresAuditLog(URL!).events()).length, 2);
+  } finally {
+    await pool.query("DROP TABLE IF EXISTS audit_events");
+    await pool.end();
+  }
 });

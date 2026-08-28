@@ -1,7 +1,6 @@
 import type { PendingApprovalRecord } from "../types.ts";
 import { orgId as orgIdOf } from "../config.ts";
 import { parseScopeId, scopeId } from "../types.ts";
-import { setFileEnabled } from "../files/file-lifecycle.ts";
 import { fileArtifactId, artifactPath } from "../files/file-artifact-store.ts";
 import { transcriptEntries, windowedTranscript } from "../sessions/session-store.ts";
 import { SEARCH_HIT_LIMIT, searchSnippet, searchTerms } from "../sessions/entry-search.ts";
@@ -156,7 +155,7 @@ export function createSessionMethods(
       if (!deps.identity.isInternal(deps.identity.classify(principalId))) return false;
       const artifact = await deps.files.get(id, { includeDisabled: true });
       if (!artifact || artifact.ownerScopeId !== scopeId("personal", principalId)) return false;
-      await setFileEnabled(deps.files, artifact, enabled, principalId, deps.auditLog);
+      await deps.files.setEnabled(artifact.id, enabled, principalId);
       return true;
     },
 
